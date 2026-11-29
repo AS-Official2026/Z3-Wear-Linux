@@ -1,0 +1,134 @@
+name: Build Z3 Linux boot.img
+
+on:
+  workflow_dispatch:
+    inputs:
+      busybox_url:
+        description: 'Static armhf busybox URL'
+        required: false
+        type: string
+        default: 'https://busybox.net/downloads/binaries/1.35.0-i686-linux-musl/busybox'
+      cmdline_extra:
+        description: 'extra kernel cmdline (appended)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cpio gzip python3 curl file
+          python3 -m pip install --quiet --no-input mkbootimg 2>/dev/null || true
+          # 官方 mkbootimg（AOSP 提供 pip 版）
+          python3 -c "import mkbootimg" 2>/dev/null && echo "mkbootimg python ok" || echo "need manual mkbootimg"
+
+      - name: Show inputs
+        run: |
+          echo "kernel: $(ls -l kernel 2>/dev/null || echo MISSING)"
+          file kernel 2>/dev/null || true
+          echo "cmdline extra: '${{ inputs.cmdline_extra }}'"
+
+      - name: Fetch static busybox (armhf)
+        run: |
+          set -e
+          # 优先用体积小的 ARMv7 静态 busybox
+          for u in \
+            "https://busybox.net/downloads/binaries/1.35.0-armv7l-linux-musleabihf/busybox" \
+            "https://busybox.net/downloads/binaries/1.31.0-defconfig-multiarch-musl/busybox-armv7l" ; do
+            echo "try $u"
+            if curl -sSfL --max-time 60 "$u" -o busybox.bin; then
+              if file busybox.bin | grep -qi 'ELF 32-bit.*ARM'; then
+                echo "OK: $(file busybox.bin)"
+                break
+              fi
+              echo "wrong arch: $(file busybox.bin)"
+            fi
+          done
+          test -f busybox.bin || { echo "no busybox downloaded"; exit 1; }
+          chmod +x busybox.bin
+          ls -l busybox.bin
+
+      - name: Build initramfs
+        run: |
+          set -e
+          rm -rf root
+          mkdir -p root/bin root/dev root/proc root/sys root/etc/init.d root/tmp root/mnt
+          cp busybox.bin root/bin/busybox
+          chmod 755 root/bin/busybox
+
+          cp linux/init.sh root/init
+          chmod 755 root/init
+
+          cat > root/etc/init.d/rcS <<'EOF'
+          #!/bin/busybox sh
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null
+          EOF
+          chmod 755 root/etc/init.d/rcS
+
+          cat > root/etc/inittab <<'EOF'
+          ::sysinit:/etc/init.d/rcS
+          ::askfirst:/bin/sh
+          ::shutdown:/bin/umount -a -r
+          EOF
+
+          cd root
+          find . -print0 | cpio --null -o -H newc --quiet > ../initramfs.cpio
+          cd ..
+          gzip -9 -c initramfs.cpio > initramfs.cpio.gz
+          ls -l initramfs.cpio initramfs.cpio.gz
+
+      - name: Pack boot.img
+        run: |
+          set -e
+          ARCH_CMDLINE='console=ttyHSL0,115200,n8 androidboot.console=ttyHSL0 androidboot.hardware=qcom msm_rtb.filter=0x237 ehci-hcd.park=3 androidboot.bootdevice=7824900.sdhci lpm_levels.sleep_disabled=1 earlyprintk buildvariant=user'
+          EXTRA='${{ inputs.cmdline_extra }}'
+          CMD="$ARCH_CMDLINE ${EXTRA}"
+          echo "cmdline: $CMD"
+
+          python3 -m mkbootimg \
+            --kernel kernel \
+            --ramdisk initramfs.cpio.gz \
+            --base 0x80000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x01000000 \
+            --tags_offset 0x00000100 \
+            --pagesize 2048 \
+            --cmdline "$CMD" \
+            --output boot-linux.img
+          ls -l boot-linux.img
+          sha256sum boot-linux.img | tee boot-linux.img.sha256
+
+      - name: Verify image
+        run: |
+          python3 - <<'EOF'
+          import struct
+          d = open('boot-linux.img','rb').read()
+          print('size', len(d), 'magic', d[:8])
+          ks, ka = struct.unpack_from('<II', d, 8)
+          rs, ra = struct.unpack_from('<II', d, 16)
+          ps, = struct.unpack_from('<I', d, 36)
+          print('kernel', ks, 'ramdisk', rs, 'pagesize', ps)
+          print('cmdline', d[64:64+256].split(b'\x00')[0].decode())
+          EOF
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: z3-linux-boot
+          path: |
+            boot-linux.img
+            boot-linux.img.sha256
+            initramfs.cpio.gz
+          if-no-files-found: error
