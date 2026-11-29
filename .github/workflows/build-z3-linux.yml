@@ -97,7 +97,8 @@ jobs:
           CMD="$ARCH_CMDLINE ${EXTRA}"
           echo "cmdline: $CMD"
 
-          python3 -m mkbootimg \
+          # 用仓库自带的纯 python 打包器（不依赖 pip）
+          python3 mkbootimg.py \
             --kernel kernel \
             --ramdisk initramfs.cpio.gz \
             --base 0x80000000 \
@@ -105,22 +106,44 @@ jobs:
             --ramdisk_offset 0x01000000 \
             --tags_offset 0x00000100 \
             --pagesize 2048 \
+            --os_version 0x0e04090c \
             --cmdline "$CMD" \
-            --output boot-linux.img
-          ls -l boot-linux.img
-          sha256sum boot-linux.img | tee boot-linux.img.sha256
+            --output boot-linux-nosig.img
+          ls -l boot-linux-nosig.img
+
+          # 再产出一个「带原厂签名尾巴」的版本：大小与原厂一致
+          python3 - <<'PYEOF'
+          import os
+          sig = open('stock-sig.bin', 'rb').read()
+          base = open('boot-linux-nosig.img', 'rb').read()
+          STOCK_SIZE = 12315944
+          if len(base) < STOCK_SIZE - len(sig):
+              base = base + b'\x00' * (STOCK_SIZE - len(sig) - len(base))
+          out = base + sig
+          open('boot-linux-sig.img', 'wb').write(out)
+          print('signed-size image:', len(out), '(stock 12315944)')
+          PYEOF
+
+          ls -l boot-linux*.img
+          sha256sum boot-linux*.img | tee boot-sha256.txt
 
       - name: Verify image
         run: |
           python3 - <<'EOF'
           import struct
-          d = open('boot-linux.img','rb').read()
-          print('size', len(d), 'magic', d[:8])
-          ks, ka = struct.unpack_from('<II', d, 8)
-          rs, ra = struct.unpack_from('<II', d, 16)
-          ps, = struct.unpack_from('<I', d, 36)
-          print('kernel', ks, 'ramdisk', rs, 'pagesize', ps)
-          print('cmdline', d[64:64+256].split(b'\x00')[0].decode())
+          for name in ('boot-linux-nosig.img', 'boot-linux-sig.img'):
+              d = open(name, 'rb').read()
+              print('==', name, 'size', len(d), 'magic', d[:8])
+              ks, ka = struct.unpack_from('<II', d, 8)
+              rs, ra = struct.unpack_from('<II', d, 16)
+              ps, = struct.unpack_from('<I', d, 36)
+              print('   kernel', ks, 'ramdisk', rs, 'pagesize', ps)
+              print('   cmdline', d[64:64+200].split(b'\x00')[0].decode())
+              # 校验 ramdisk 位置
+              koff = ps
+              roff = ps + ((ks + ps - 1)//ps)*ps
+              rd = d[roff:roff+4]
+              print('   ramdisk @%d starts %s (expect 1f8b)' % (roff, rd.hex()))
           EOF
 
       - name: Upload
@@ -128,7 +151,8 @@ jobs:
         with:
           name: z3-linux-boot
           path: |
-            boot-linux.img
-            boot-linux.img.sha256
+            boot-linux-nosig.img
+            boot-linux-sig.img
+            boot-sha256.txt
             initramfs.cpio.gz
           if-no-files-found: error
