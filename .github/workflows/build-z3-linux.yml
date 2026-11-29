@@ -1,18 +1,13 @@
-name: Build Z3 Linux boot.img
+name: Build Z3 Linux boot + recovery images
 
 on:
   workflow_dispatch:
     inputs:
-      busybox_url:
-        description: 'Static armhf busybox URL'
+      mode:
+        description: 'which image(s) to build: boot / rec / both'
         required: false
         type: string
-        default: 'https://busybox.net/downloads/binaries/1.35.0-i686-linux-musl/busybox'
-      cmdline_extra:
-        description: 'extra kernel cmdline (appended)'
-        required: false
-        type: string
-        default: ''
+        default: 'both'
 
 jobs:
   build:
@@ -28,142 +23,99 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cpio gzip python3 curl file
-          python3 -m pip install --quiet --no-input mkbootimg 2>/dev/null || true
-          # 官方 mkbootimg（AOSP 提供 pip 版）
-          python3 -c "import mkbootimg" 2>/dev/null && echo "mkbootimg python ok" || echo "need manual mkbootimg"
-
-      - name: Show inputs
-        run: |
-          echo "kernel: $(ls -l kernel 2>/dev/null || echo MISSING)"
-          file kernel 2>/dev/null || true
-          echo "cmdline extra: '${{ inputs.cmdline_extra }}'"
+          file kernel rec/kernel || true
+          ls -l kernel rec/kernel 2>/dev/null
 
       - name: Fetch static busybox (armhf)
         run: |
           set -e
-          # 优先用体积小的 ARMv7 静态 busybox
           for u in \
             "https://busybox.net/downloads/binaries/1.35.0-armv7l-linux-musleabihf/busybox" \
             "https://busybox.net/downloads/binaries/1.31.0-defconfig-multiarch-musl/busybox-armv7l" ; do
             echo "try $u"
-            if curl -sSfL --max-time 60 "$u" -o busybox.bin; then
+            if curl -sSfL --max-time 90 "$u" -o busybox.bin; then
               if file busybox.bin | grep -qi 'ELF 32-bit.*ARM'; then
-                echo "OK: $(file busybox.bin)"
-                break
+                echo "OK: $(file busybox.bin)"; break
               fi
               echo "wrong arch: $(file busybox.bin)"
             fi
           done
-          test -f busybox.bin || { echo "no busybox downloaded"; exit 1; }
+          test -f busybox.bin || { echo "no busybox"; exit 1; }
           chmod +x busybox.bin
-          ls -l busybox.bin
 
       - name: Build initramfs
         run: |
           set -e
           rm -rf root
-          mkdir -p root/bin root/dev root/proc root/sys root/etc/init.d root/tmp root/mnt
+          mkdir -p root/bin root/dev root/proc root/sys root/etc/init.d root/tmp root/mnt root/run
           cp busybox.bin root/bin/busybox
           chmod 755 root/bin/busybox
-
           cp linux/init.sh root/init
           chmod 755 root/init
-
-          cat > root/etc/init.d/rcS <<'EOF'
-          #!/bin/busybox sh
-          mount -t proc proc /proc
-          mount -t sysfs sysfs /sys
-          mount -t devtmpfs devtmpfs /dev 2>/dev/null
-          EOF
-          chmod 755 root/etc/init.d/rcS
-
-          cat > root/etc/inittab <<'EOF'
-          ::sysinit:/etc/init.d/rcS
-          ::askfirst:/bin/sh
-          ::shutdown:/bin/umount -a -r
-          EOF
-
           cd root
           find . -print0 | cpio --null -o -H newc --quiet > ../initramfs.cpio
           cd ..
           gzip -9 -c initramfs.cpio > initramfs.cpio.gz
-          ls -l initramfs.cpio initramfs.cpio.gz
+          ls -l initramfs.cpio.gz
+          echo "--- verify ---"
+          python3 -c "
+          import gzip
+          d = gzip.decompress(open('initramfs.cpio.gz','rb').read())
+          print('cpio size', len(d), 'magic', d[:6])
+          "
 
-      - name: Pack boot.img
+      - name: Pack images
         run: |
           set -e
-          ARCH_CMDLINE='console=ttyHSL0,115200,n8 androidboot.console=ttyHSL0 androidboot.hardware=qcom msm_rtb.filter=0x237 ehci-hcd.park=3 androidboot.bootdevice=7824900.sdhci lpm_levels.sleep_disabled=1 earlyprintk buildvariant=user'
-          EXTRA='${{ inputs.cmdline_extra }}'
-          CMD="$ARCH_CMDLINE ${EXTRA}"
+          # 关键改动：加 rdinit=/init（强制用 initramfs 的 init）、loglevel=8、
+          # 去掉 androidboot.hardware / buildvariant（避免内核走 Android 模式）
+          CMD='console=ttyHSL0,115200,n8 androidboot.console=ttyHSL0 msm_rtb.filter=0x237 ehci-hcd.park=3 androidboot.bootdevice=7824900.sdhci lpm_levels.sleep_disabled=1 earlyprintk rdinit=/init loglevel=8 ignore_loglevel panic=0'
           echo "cmdline: $CMD"
 
-          # 用仓库自带的纯 python 打包器（不依赖 pip）
-          python3 mkbootimg.py \
-            --kernel kernel \
-            --ramdisk initramfs.cpio.gz \
-            --base 0x80000000 \
-            --kernel_offset 0x00008000 \
-            --ramdisk_offset 0x01000000 \
-            --tags_offset 0x00000100 \
-            --pagesize 2048 \
-            --os_version 0x0e04090c \
-            --cmdline "$CMD" \
-            --output boot-linux-nosig.img
-          ls -l boot-linux-nosig.img
-
-          # 再产出一个「带原厂签名尾巴」的版本：大小与原厂一致
-          python3 - <<'PYEOF'
-          import os
-          sig = open('stock-sig.bin', 'rb').read()
-          base = open('boot-linux-nosig.img', 'rb').read()
-          STOCK_SIZE = 12315944
-          if len(base) < STOCK_SIZE - len(sig):
-              base = base + b'\x00' * (STOCK_SIZE - len(sig) - len(base))
-          out = base + sig
-          open('boot-linux-sig.img', 'wb').write(out)
-          print('signed-size image:', len(out), '(stock 12315944)')
+          mk() { # kernel ramdisk sig pad out
+            python3 mkbootimg.py \
+              --kernel "$1" --ramdisk "$2" \
+              --base 0x80000000 --kernel_offset 0x00008000 \
+              --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
+              --pagesize 2048 --os_version 0x0e04090c \
+              --cmdline "$CMD" --output "$5-nosig.img"
+            # 带原厂签名尾巴 + 对齐到原厂大小
+            python3 - "$5-nosig.img" "$3" "$4" "$5-sig.img" <<'PYEOF'
+          import sys
+          nosig, sigp, padsz, outp = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+          sig = open(sigp,'rb').read()
+          base = open(nosig,'rb').read()
+          if len(base) < padsz - len(sig):
+              base += b'\x00' * (padsz - len(sig) - len(base))
+          open(outp,'wb').write(base + sig)
+          print(outp, len(base)+len(sig))
           PYEOF
+          }
 
-          ls -l boot-linux*.img
-          sha256sum boot-linux*.img | tee boot-sha256.txt
+          # boot 版（原厂 12315944）
+          mk kernel initramfs.cpio.gz stock-sig.bin 12315944 boot-linux
+          # recovery 版（原厂 13085996）
+          if [ -f rec/kernel ]; then
+            mk rec/kernel initramfs.cpio.gz rec/stock-sig.bin 13085996 rec-linux
+          fi
 
-      - name: Verify image
-        run: |
-          python3 - <<'EOF'
-          import struct
-          for name in ('boot-linux-nosig.img', 'boot-linux-sig.img'):
-              d = open(name, 'rb').read()
-              print('==', name, 'size', len(d), 'magic', d[:8])
-              ks, ka = struct.unpack_from('<II', d, 8)
-              rs, ra = struct.unpack_from('<II', d, 16)
-              ps, = struct.unpack_from('<I', d, 36)
-              print('   kernel', ks, 'ramdisk', rs, 'pagesize', ps)
-              print('   cmdline', d[64:64+200].split(b'\x00')[0].decode())
-              # 校验 ramdisk 位置
-              koff = ps
-              roff = ps + ((ks + ps - 1)//ps)*ps
-              rd = d[roff:roff+4]
-              print('   ramdisk @%d starts %s (expect 1f8b)' % (roff, rd.hex()))
-          EOF
+          ls -l boot-linux*.img rec-linux*.img 2>/dev/null
+          sha256sum *.img | tee sha256.txt
 
-      - name: Publish images to repo
+      - name: Publish to repo
         run: |
           set -e
           mkdir -p out
-          cp boot-linux-nosig.img boot-linux-sig.img boot-sha256.txt initramfs.cpio.gz out/
-          git config user.name  "ci-bot"
+          cp *.img sha256.txt initramfs.cpio.gz out/
+          git config user.name "ci-bot"
           git config user.email "ci@users.noreply.github.com"
           git add -f out/
-          git commit -m "build: z3 linux boot images $(date -u +%Y%m%d-%H%M)" || echo "nothing to commit"
+          git commit -m "build: $(date -u +%Y%m%d-%H%M) images" || echo "nothing"
           git push || echo "push skipped"
 
-      - name: Upload
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: z3-linux-boot
-          path: |
-            boot-linux-nosig.img
-            boot-linux-sig.img
-            boot-sha256.txt
-            initramfs.cpio.gz
+          name: z3-images
+          path: out/
           if-no-files-found: error
