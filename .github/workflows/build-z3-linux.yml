@@ -146,6 +146,17 @@ jobs:
               print('   ramdisk @%d starts %s (expect 1f8b)' % (roff, rd.hex()))
           EOF
 
+      - name: Publish images to repo
+        run: |
+          set -e
+          mkdir -p out
+          cp boot-linux-nosig.img boot-linux-sig.img boot-sha256.txt initramfs.cpio.gz out/
+          git config user.name  "ci-bot"
+          git config user.email "ci@users.noreply.github.com"
+          git add -f out/
+          git commit -m "build: z3 linux boot images $(date -u +%Y%m%d-%H%M)" || echo "nothing to commit"
+          git push || echo "push skipped"
+
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
